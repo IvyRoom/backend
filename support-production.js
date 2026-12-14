@@ -4,6 +4,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const timers = require('node:timers/promises');
 const { createSupportApp } = require('./support-app');
 const { createSupportUsersAdapter } = require('./integrations/support-users');
 const { createPagarmeAdapter } = require('./integrations/pagarme');
@@ -66,8 +67,48 @@ function processExists(pid) {
     catch (error) { if (error.code === 'ESRCH') return false; return true; }
 }
 
+async function openWindowsLock(filename) {
+    // Node 24's bundled libuv (include/uv/win.h) maps this flag to CreateFile with sharing disabled.
+    const UV_FS_O_EXLOCK = 0x10000000;
+    // Azure can route requests to a replacement while the previous worker is still draining.
+    for (const delay of [0, 250, 500, 1000, 2000]) {
+        if (delay) await timers.setTimeout(delay);
+        try {
+            const existing = await fs.lstat(filename).catch(error => {
+                if (error.code !== 'ENOENT') throw error;
+            });
+            if (existing && !existing.isFile()) throw failure('storage_locked');
+            return await fs.open(filename, fs.constants.O_RDWR | fs.constants.O_CREAT | UV_FS_O_EXLOCK, 0o600);
+        } catch (error) {
+            if (error.code !== 'EBUSY') throw error;
+        }
+    }
+    throw failure('storage_locked');
+}
+
+async function acquireWindowsLock(filename) {
+    let handle;
+    try {
+        handle = await openWindowsLock(filename);
+        // Refuse to run if the runtime or the mounted share ignores exclusive sharing.
+        const probe = await fs.open(filename, 'r+').catch(error => {
+            if (error.code !== 'EBUSY') throw error;
+        });
+        if (probe) {
+            await probe.close();
+            throw failure('storage_locked');
+        }
+    } catch {
+        await handle?.close();
+        throw failure('storage_locked');
+    }
+    // The handle owns the lock. Leaving the path in place avoids unlinking a successor's file.
+    return { verify: () => handle.stat(), release: () => handle.close() };
+}
+
 async function acquireProductionLock(directory, instance) {
     const filename = path.join(directory, 'production.lock');
+    if (process.platform === 'win32') return acquireWindowsLock(filename);
     const recoveryPath = path.join(directory, 'production-recovery.lock');
     const owner = { instance, pid: process.pid, token: crypto.randomUUID() };
     async function create() {
@@ -98,12 +139,13 @@ async function acquireProductionLock(directory, instance) {
         }
     }
     let released;
-    return () => released ??= (async () => {
+    const release = () => released ??= (async () => {
         await handle.close();
         const current = JSON.parse(await fs.readFile(filename, 'utf8'));
         if (current.token !== owner.token) throw failure('storage_owner_changed');
         await fs.rm(filename);
     })();
+    return { verify: () => handle.stat(), release };
 }
 
 async function bindEnvironment(directory, publicKey) {
@@ -119,11 +161,12 @@ async function bindEnvironment(directory, publicKey) {
     }
 }
 
-function createSupportBackup(directory, now = Date.now) {
+function createSupportBackup(directory, now = Date.now, verifyLock) {
     const root = path.join(directory, 'backups');
     let pending;
     let savedDate;
     async function snapshot(date) {
+        if (verifyLock) await verifyLock();
         await fs.mkdir(root, { recursive: true, mode: 0o700 });
         const expectedRoot = path.join(await fs.realpath(directory), 'backups');
         if ((await fs.lstat(root)).isSymbolicLink() || path.relative(await fs.realpath(root), expectedRoot) !== '') throw failure('invalid_backup_directory');
@@ -168,12 +211,12 @@ function createSupportBackup(directory, now = Date.now) {
     };
 }
 
-function backedStore(store, mutations, backup) {
+function backedStore(store, mutations, beforeMutation) {
     return new Proxy(store, { get(target, name) {
         const value = Reflect.get(target, name);
         if (typeof value !== 'function') return value;
         if (!mutations.includes(name)) return value.bind(target);
-        return async (...args) => { await backup.ensure(); return value.apply(target, args); };
+        return async (...args) => { await beforeMutation(); return value.apply(target, args); };
     } });
 }
 
@@ -182,31 +225,33 @@ function createSupportProductionRuntime({ environment = process.env, graphClient
     const settings = productionSettings(environment);
     if (!settings) return undefined;
     let initialization;
-    let release;
+    let lock;
     let stopped = false;
     async function initialize() {
         const directory = await privateDirectory(settings.directory);
-        release = await acquireProductionLock(directory, settings.instance);
+        const owner = await acquireProductionLock(directory, settings.instance);
         try {
             await bindEnvironment(directory, settings.publicKey);
-            const backup = createSupportBackup(directory, now);
+            const backup = createSupportBackup(directory, now, owner.verify);
             await backup.ensure();
-            const sessionStore = backedStore(await (factories.openSessionStore || openSupportSessionStore)(directory), ['set', 'delete', 'prune'], backup);
-            const bookingStore = backedStore((factories.createBookingStore || createSupportBookingStore)(directory), ['write', 'remove', 'writeAvailabilityIntent', 'clearAvailabilityIntent'], backup);
-            const cardStore = backedStore((factories.createCardStore || createSupportCardStore)(directory), ['write'], backup);
+            const beforeMutation = async () => { await backup.ensure(); await owner.verify(); };
+            const sessionStore = backedStore(await (factories.openSessionStore || openSupportSessionStore)(directory), ['set', 'delete', 'prune'], beforeMutation);
+            const bookingStore = backedStore((factories.createBookingStore || createSupportBookingStore)(directory), ['write', 'remove', 'writeAvailabilityIntent', 'clearAvailabilityIntent'], beforeMutation);
+            const cardStore = backedStore((factories.createCardStore || createSupportCardStore)(directory), ['write'], beforeMutation);
             const appointments = (factories.createAppointments || createSupportAppointmentsAdapter)({ graphClient, availabilityJournal: {
                 read: () => bookingStore.readAvailabilityIntent(), write: value => bookingStore.writeAvailabilityIntent(value),
                 clear: () => bookingStore.clearAvailabilityIntent(),
             } });
-            return createApplication({ environment: 'production', origin: 'https://machadogestao.com', apiOnly: true, preload: true,
+            const app = createApplication({ environment: 'production', origin: 'https://machadogestao.com', apiOnly: true, preload: true,
                 users: (factories.createUsers || createSupportUsersAdapter)({ graphClient, environment: 'production' }),
                 pagarme: (factories.createPagarme || createPagarmeAdapter)({ publicKey: settings.publicKey, secretKey: settings.secretKey, environment: 'production' }),
                 sessionStore, bookingStore, cardStore, appointments,
                 bookingNotifications: (factories.createNotifications || createSupportBookingNotifications)({ graphClient }),
                 publicKey: settings.publicKey, now });
+            lock = owner;
+            return app;
         } catch (error) {
-            await release();
-            release = undefined;
+            await owner.release();
             throw error;
         }
     }
@@ -223,14 +268,17 @@ function createSupportProductionRuntime({ environment = process.env, graphClient
     return {
         ready,
         async middleware(req, res, next) {
-            try { return (await ready())(req, res, next); }
-            catch { return res.status(503).json({ error: 'support_management.service_unavailable' }); }
+            try {
+                const app = await ready();
+                await lock.verify();
+                return app(req, res, next);
+            } catch { return res.status(503).json({ error: 'support_management.service_unavailable' }); }
         },
         async stop() {
             stopped = true;
             const pending = initialization;
             if (pending) await pending.catch(() => {});
-            if (release) { await release(); release = undefined; }
+            if (lock) { await lock.release(); lock = undefined; }
         },
     };
 }
