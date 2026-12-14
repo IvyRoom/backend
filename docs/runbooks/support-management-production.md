@@ -41,12 +41,19 @@ Production defaults to the existing Azure persistent content share at
 private absolute path outside the application tree. A storage-disabled or
 local-cache HOME is not accepted as the default. No Azure service is created.
 
-Run one App Service instance and one Node/IISNode worker for this app. The
-runtime takes an exclusive metadata lock; a second owner receives an unavailable
-response instead of making competing booking writes. Stop the connected local
-runner before customers use this same appointments workbook. Continue automated
-local development with synthetic dependencies; do not run two booking writers
-against the shared workbook.
+Run one App Service instance and one Node/IISNode process for this app. Azure
+can briefly run the old and new instances together during
+[worker replacement](https://learn.microsoft.com/en-us/azure/app-service/routine-maintenance-downtime).
+Both see the same persistent directory. Windows grants one process an exclusive
+open handle to `production.lock`. A second process must wait for the share to
+release the old handle, even if the old instance has already stopped. This also
+protects a running previous release, which holds its file open.
+
+The runtime checks that the share rejects a competing open before initializing.
+It checks the handle again before dispatching support requests, taking snapshots
+and mutating local metadata. Keep the connected local runner stopped while
+customers use this workbook. Continue automated local development with
+synthetic dependencies.
 
 ## Existing data
 
@@ -112,12 +119,25 @@ hosted check verifies the different domain, live configuration and delivery.
 
 ## Recovery
 
-Stop this support runtime before changing/restoring its private metadata. A
-same-instance dead-PID lock is recoverable at the next initialization attempt.
-A lock from another Azure instance is deliberately not removed automatically:
-verify that instance/worker is stopped before removing only its stale
-`production.lock`. Never remove a lock held by an active writer. An initialization
-failure can be retried by a later request after its underlying cause is fixed.
+On Windows, leave `production.lock` in place, including after shutdown. It may be
+empty or contain an old instance ID. Only the open handle establishes ownership.
+After a crash or worker replacement, a later request can initialize support as
+soon as Windows releases the handle. During overlap, initialization retries a
+busy open four times with 3.75 seconds of total backoff. If contention persists
+the API returns 503. A later request retries initialization. This never replays
+a user operation.
+Verify recovery with an unauthenticated GET to `/atendimentos/api/config` on
+the shared backend. Expect HTTP 200 and the production environment.
+
+If 503 persists, verify the worker count, the storage mount and
+[SMB handle state](https://learn.microsoft.com/en-us/troubleshoot/azure/azure-storage/files-troubleshoot-smb-connectivity#unable-to-modify-move-rename-or-delete-a-file-or-directory).
+Never delete the file or force a takeover to resolve contention. A worker with
+an invalid handle must be recycled if it cannot recover access. Stop the runtime
+before changing or restoring private metadata. For rollback to the old PID-based
+release only, first confirm every writer is stopped and the handle is released,
+then remove only the idle `production.lock` before starting that release.
+Non-Windows hosts still require a confirmed dead PID on the same instance for
+automatic recovery.
 
 Preserve all card and reservation journals. Use the existing sandbox runbook's
 stage-by-stage recovery rules with the production runtime and live account;

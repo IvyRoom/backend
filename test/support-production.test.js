@@ -3,11 +3,15 @@
 require('./deny-production-network');
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const timers = require('node:timers/promises');
 const { createSupportProductionRuntime, productionSettings, acquireProductionLock, createSupportBackup } = require('../support-production');
 const runtimes = new Map();
+const windows = process.platform === 'win32';
 
 async function directory(t) {
     const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'support-production-'));
@@ -24,6 +28,12 @@ async function directory(t) {
 function environment(directory, extra = {}) {
     return { SUPPORT_MANAGEMENT_ENABLED: 'true', SUPPORT_DATA_DIRECTORY: directory,
         PAGARME_PUBLIC_KEY_PRODUCTION: 'pk_live_synthetic', PAGARME_API_KEY_PRODUCTION: 'sk_live_synthetic', ...extra };
+}
+
+async function assertLockReleased(root) {
+    const replacement = await acquireProductionLock(root, 'replacement');
+    await replacement.release();
+    if (!windows) assert.equal((await fs.readdir(root)).includes('production.lock'), false);
 }
 
 function fixture(env, overrides = {}) {
@@ -96,10 +106,11 @@ test('runtime construction is lazy and first use opens durable stores once with 
     assert.equal(JSON.stringify(marker).includes('pk_live_'), false);
     assert.ok((await fs.readdir(root)).includes('sessions.json'));
     await runtime.stop();
-    assert.equal((await fs.readdir(root)).includes('production.lock'), false);
+    await assertLockReleased(root);
 });
 
 test('separate production workers cannot initialize the same metadata directory concurrently', async t => {
+    const wait = t.mock.method(timers, 'setTimeout', async () => {});
     const root = await directory(t);
     const first = fixture(environment(root)).runtime;
     const second = fixture(environment(root)).runtime;
@@ -107,17 +118,34 @@ test('separate production workers cannot initialize the same metadata directory 
     t.after(() => second.stop());
     await first.ready();
     await assert.rejects(second.ready(), { code: 'support_production.storage_locked' });
+    if (windows) assert.deepEqual(wait.mock.calls.map(call => call.arguments[0]), [250, 500, 1000, 2000]);
     await first.stop();
     await second.ready();
 });
 
-test('a dead same-instance owner is recovered while foreign owners and uncertain recovery are preserved', async t => {
+test('Windows lets an overlapping request finish once the previous owner drains', { skip: !windows }, async t => {
+    const root = await directory(t);
+    const previous = fixture(environment(root, { WEBSITE_INSTANCE_ID: 'previous' }));
+    const replacement = fixture(environment(root, { WEBSITE_INSTANCE_ID: 'replacement' }));
+    await previous.runtime.ready();
+    const wait = t.mock.method(timers, 'setTimeout', async () => {
+        assert.deepEqual(replacement.calls, []);
+        await previous.runtime.stop();
+    });
+    const response = {};
+    await replacement.runtime.middleware({}, response, () => assert.fail('must not fall through'));
+    assert.equal(response.statusCode, 204);
+    assert.equal(wait.mock.callCount(), 1);
+    assert.equal(replacement.calls.filter(([name]) => name === 'application').length, 1);
+});
+
+test('non-Windows recovery only reclaims a confirmed dead same-instance owner', { skip: windows }, async t => {
     const root = await directory(t);
     const filename = path.join(root, 'production.lock');
     await fs.writeFile(filename, JSON.stringify({ instance: 'same', pid: 2147483647, token: 'old' }));
-    const release = await acquireProductionLock(root, 'same');
+    const lock = await acquireProductionLock(root, 'same');
     assert.equal(JSON.parse(await fs.readFile(filename, 'utf8')).pid, process.pid);
-    await release();
+    await lock.release();
     const foreign = JSON.stringify({ instance: 'other-host', pid: 2147483647, token: 'foreign' });
     await fs.writeFile(filename, foreign);
     await assert.rejects(acquireProductionLock(root, 'same'), { code: 'support_production.storage_locked' });
@@ -125,6 +153,94 @@ test('a dead same-instance owner is recovered while foreign owners and uncertain
     await fs.writeFile(path.join(root, 'production-recovery.lock'), 'review required');
     await assert.rejects(acquireProductionLock(root, 'same'), { code: 'support_production.storage_locked' });
     assert.equal(await fs.readFile(path.join(root, 'production-recovery.lock'), 'utf8'), 'review required');
+});
+
+test('Windows respects a live legacy writer and safely reuses its abandoned marker', { skip: !windows }, async t => {
+    t.mock.method(timers, 'setTimeout', async () => {});
+    const root = await directory(t);
+    const filename = path.join(root, 'production.lock');
+    const previous = JSON.stringify({ instance: 'previous', pid: process.pid, token: 'legacy' });
+    const legacy = await fs.open(filename, 'wx', 0o600);
+    const { runtime, calls } = fixture(environment(root, { WEBSITE_INSTANCE_ID: 'replacement' }));
+    try {
+        await legacy.writeFile(previous);
+        await assert.rejects(runtime.ready(), { code: 'support_production.storage_locked' });
+        assert.deepEqual(calls, []);
+    } finally { await legacy.close(); }
+    await runtime.ready();
+    await assert.rejects(fs.open(filename, 'wx'), { code: 'EEXIST' });
+    await assert.rejects(fs.readFile(filename), { code: 'EBUSY' });
+    await runtime.stop();
+    assert.equal(await fs.readFile(filename, 'utf8'), previous);
+});
+
+test('Windows transfers ownership across instances after abrupt process termination', { skip: !windows, timeout: 15000 }, async t => {
+    t.mock.method(timers, 'setTimeout', async () => {});
+    const root = await directory(t);
+    const child = spawn(process.execPath, ['-e', `
+        const { acquireProductionLock } = require(process.argv[1]);
+        acquireProductionLock(process.argv[2], 'retired').then(lock => {
+            process.on('message', () => lock.release());
+            process.send('locked');
+        });
+    `, require.resolve('../support-production'), root], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true });
+    const exited = once(child, 'exit');
+    const { runtime, calls } = fixture(environment(root, { WEBSITE_INSTANCE_ID: 'replacement' }));
+    try {
+        const [message] = await Promise.race([once(child, 'message', { signal: t.signal }), exited]);
+        assert.equal(message, 'locked');
+        await assert.rejects(runtime.ready(), { code: 'support_production.storage_locked' });
+        assert.deepEqual(calls, []);
+    } finally {
+        child.kill('SIGKILL');
+        await exited;
+    }
+    await runtime.ready();
+    assert.equal(calls.filter(([name]) => name === 'application').length, 1);
+    await assert.rejects(acquireProductionLock(root, 'third'), { code: 'support_production.storage_locked' });
+});
+
+test('Windows rejects storage that accepts a second open and retries after exclusivity is restored', { skip: !windows }, async t => {
+    const root = await directory(t);
+    const open = fs.open;
+    const shared = t.mock.method(fs, 'open', (filename, flags, mode) => {
+        if (path.basename(filename) === 'production.lock' && typeof flags === 'number') flags = 'a+';
+        return open(filename, flags, mode);
+    });
+    const { runtime, calls } = fixture(environment(root));
+    await assert.rejects(runtime.ready(), { code: 'support_production.storage_locked' });
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await fs.readdir(root), ['production.lock']);
+    shared.mock.restore();
+    await runtime.ready();
+});
+
+test('a lost Windows handle blocks requests and metadata writes even after a successor starts', { skip: !windows }, async t => {
+    t.mock.method(timers, 'setTimeout', async () => {});
+    const root = await directory(t);
+    const open = fs.open;
+    let handle;
+    const capture = t.mock.method(fs, 'open', async (...args) => {
+        const file = await open(...args);
+        if (path.basename(args[0]) === 'production.lock') handle = file;
+        return file;
+    });
+    const first = fixture(environment(root));
+    await first.runtime.ready();
+    capture.mock.restore();
+    await handle.close();
+    const second = fixture(environment(root, { WEBSITE_INSTANCE_ID: 'replacement' }));
+    await second.runtime.ready();
+    const response = { status(code) { this.code = code; return this; }, json(body) { this.body = body; } };
+    await first.runtime.middleware({}, response, () => assert.fail('must not dispatch'));
+    assert.equal(response.code, 503);
+    assert.deepEqual(response.body, { error: 'support_management.service_unavailable' });
+    for (const store of [first.options().cardStore, first.options().bookingStore]) {
+        await assert.rejects(store.write('synthetic', {}), { code: 'EBADF' });
+    }
+    await assert.rejects(first.options().sessionStore.prune(0), { code: 'EBADF' });
+    await first.runtime.stop();
+    await assert.rejects(acquireProductionLock(root, 'third'), { code: 'support_production.storage_locked' });
 });
 
 test('production refuses unlabeled sandbox state and mismatched account keys without overwriting files', async t => {
@@ -151,7 +267,7 @@ test('failed initialization releases its owner and returns a fixed unavailable r
     await runtime.middleware({}, response, () => { throw new Error('must not fall through'); });
     assert.equal(response.code, 503);
     assert.deepEqual(response.body, { error: 'support_management.service_unavailable' });
-    assert.equal((await fs.readdir(root)).includes('production.lock'), false);
+    await assertLockReleased(root);
 });
 
 test('initialization can retry after a metadata-only setup failure without replaying integrations', async t => {
@@ -187,7 +303,7 @@ test('stop waits for pending initialization, releases its owner and prevents lat
     await ready;
     await stop;
     await assert.rejects(runtime.ready(), { code: 'support_production.stopped' });
-    assert.equal((await fs.readdir(root)).includes('production.lock'), false);
+    await assertLockReleased(root);
 });
 
 test('daily snapshots retain seven dates, omit locks and unknown files, and preserve the beginning-of-day state', async t => {
